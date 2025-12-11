@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ory/x/fetcher"
 	"github.com/ory/x/sqlxx"
 
 	"golang.org/x/exp/maps"
@@ -798,6 +799,98 @@ func (s *Strategy) linkCredentials(ctx context.Context, i *identity.Identity, to
 	}
 
 	return nil
+}
+
+// updateCredentials updates the OIDC tokens for an existing provider on an identity.
+// This is called during login to keep the stored tokens fresh, ensuring webhooks
+// receive current claims when they query the identity credentials.
+func (s *Strategy) updateCredentials(ctx context.Context, i *identity.Identity, tokens *identity.CredentialsOIDCEncryptedTokens, provider, subject string) error {
+	if tokens == nil {
+		return nil
+	}
+
+	if err := s.d.PrivilegedIdentityPool().HydrateIdentityAssociations(ctx, i, identity.ExpandCredentials); err != nil {
+		return err
+	}
+
+	var conf identity.CredentialsOIDC
+	creds, err := i.ParseCredentials(s.ID(), &conf)
+	if err != nil {
+		return err
+	}
+
+	// Find the matching provider and update its tokens
+	updated := false
+	for idx, p := range conf.Providers {
+		if p.Subject == subject && p.Provider == provider {
+			// Update the tokens with fresh values from the current login
+			conf.Providers[idx].InitialAccessToken = tokens.GetAccessToken()
+			conf.Providers[idx].InitialRefreshToken = tokens.GetRefreshToken()
+			conf.Providers[idx].InitialIDToken = tokens.GetIDToken()
+			updated = true
+			break
+		}
+	}
+
+	if !updated {
+		return errors.Errorf("provider %s with subject %s not found in credentials", provider, subject)
+	}
+
+	creds.Config, err = json.Marshal(conf)
+	if err != nil {
+		return err
+	}
+
+	i.Credentials[s.ID()] = *creds
+
+	// Persist the updated credentials to the database
+	// This ensures the webhook can fetch fresh credentials when it queries the identity
+	if err := s.d.PrivilegedIdentityPool().UpdateIdentity(ctx, i); err != nil {
+		return errors.WithStack(err)
+	}
+
+	return nil
+}
+
+// updateTraitsFromClaims re-runs the Jsonnet mapper with fresh claims to update identity traits.
+// This is called during login to ensure traits stay in sync with the IdP.
+// Uses the same Jsonnet mapper execution as registration for consistency.
+func (s *Strategy) updateTraitsFromClaims(ctx context.Context, i *identity.Identity, claims *Claims, provider Provider) error {
+	// Fetch the Jsonnet mapper code from the provider's mapper URL
+	// The mapper URL can be a base64:// URL or a regular HTTP URL
+	fetch := fetcher.NewFetcher(fetcher.WithClient(s.d.HTTPClient(ctx)))
+	jsonnetMapperSnippet, err := fetch.FetchContext(ctx, provider.Config().Mapper)
+	if err != nil {
+		return errors.WithStack(errors.Wrapf(err, "failed to fetch jsonnet mapper from %s", provider.Config().Mapper))
+	}
+
+	vm, err := s.d.JsonnetVM(ctx)
+	if err != nil {
+		return err
+	}
+
+	var jsonClaims bytes.Buffer
+	if err := json.NewEncoder(&jsonClaims).Encode(claims); err != nil {
+		return err
+	}
+
+	// Execute mapper with fresh claims
+	// First arg is the filename/identifier, second arg is the actual Jsonnet code
+	vm.ExtCode("claims", jsonClaims.String())
+	evaluated, err := vm.EvaluateAnonymousSnippet(provider.Config().Mapper, string(jsonnetMapperSnippet.Bytes()))
+	if err != nil {
+		return err
+	}
+
+	// Extract traits from mapper output
+	jsonTraits := gjson.Get(evaluated, "identity.traits")
+	if !jsonTraits.IsObject() {
+		return errors.New("mapper did not return identity.traits object")
+	}
+
+	i.Traits = identity.Traits(jsonTraits.Raw)
+
+	return s.d.PrivilegedIdentityPool().UpdateIdentity(ctx, i)
 }
 
 func getAuthRedirectURL(ctx context.Context, provider Provider, req ider, state string, upstreamParameters map[string]string, opts []oauth2.AuthCodeOption) (codeURL string, err error) {
