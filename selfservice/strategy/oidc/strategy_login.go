@@ -171,29 +171,19 @@ func (s *Strategy) processLogin(ctx context.Context, w http.ResponseWriter, r *h
 	sess.CompletedLoginForWithProvider(s.ID(), identity.AuthenticatorAssuranceLevel1, provider.Config().ID, provider.Config().OrganizationID)
 	for _, c := range oidcCredentials.Providers {
 		if c.Subject == claims.Subject && c.Provider == provider.Config().ID {
-			// Update stored credentials with fresh tokens from current login
-			// This ensures webhooks receive current claims when querying identity credentials
-			if err := s.updateCredentials(ctx, i, token, provider.Config().ID, claims.Subject); err != nil {
-				// Log but don't fail login - this is a non-critical update
-				s.d.Logger().WithError(err).
-					WithField("provider", provider.Config().ID).
-					WithField("subject", claims.Subject).
-					Warn("Failed to update OIDC credentials during login")
+			if err = s.d.LoginHookExecutor().PostLoginHook(w, r, node.OpenIDConnectGroup, loginFlow, i, sess, provider.Config().ID); err != nil {
+				return nil, s.handleError(ctx, w, r, loginFlow, provider.Config().ID, nil, err)
 			}
 
 			// Update identity traits from fresh claims using the Jsonnet mapper
 			// This ensures traits stay in sync with the IdP (e.g., groups, email, name)
 			if err := s.updateTraitsFromClaims(ctx, i, claims, provider); err != nil {
-				// Log but don't fail login - this is a non-critical update
 				s.d.Logger().WithError(err).
 					WithField("provider", provider.Config().ID).
 					WithField("subject", claims.Subject).
-					Warn("Failed to update identity traits from claims during login")
+					Warn("Failed to update identity traits from claims after successful login")
 			}
 
-			if err = s.d.LoginHookExecutor().PostLoginHook(w, r, node.OpenIDConnectGroup, loginFlow, i, sess, provider.Config().ID); err != nil {
-				return nil, s.handleError(ctx, w, r, loginFlow, provider.Config().ID, nil, err)
-			}
 			return nil, nil
 		}
 	}

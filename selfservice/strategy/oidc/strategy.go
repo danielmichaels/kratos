@@ -801,57 +801,6 @@ func (s *Strategy) linkCredentials(ctx context.Context, i *identity.Identity, to
 	return nil
 }
 
-// updateCredentials updates the OIDC tokens for an existing provider on an identity.
-// This is called during login to keep the stored tokens fresh, ensuring webhooks
-// receive current claims when they query the identity credentials.
-func (s *Strategy) updateCredentials(ctx context.Context, i *identity.Identity, tokens *identity.CredentialsOIDCEncryptedTokens, provider, subject string) error {
-	if tokens == nil {
-		return nil
-	}
-
-	if err := s.d.PrivilegedIdentityPool().HydrateIdentityAssociations(ctx, i, identity.ExpandCredentials); err != nil {
-		return err
-	}
-
-	var conf identity.CredentialsOIDC
-	creds, err := i.ParseCredentials(s.ID(), &conf)
-	if err != nil {
-		return err
-	}
-
-	// Find the matching provider and update its tokens
-	updated := false
-	for idx, p := range conf.Providers {
-		if p.Subject == subject && p.Provider == provider {
-			// Update the tokens with fresh values from the current login
-			conf.Providers[idx].InitialAccessToken = tokens.GetAccessToken()
-			conf.Providers[idx].InitialRefreshToken = tokens.GetRefreshToken()
-			conf.Providers[idx].InitialIDToken = tokens.GetIDToken()
-			updated = true
-			break
-		}
-	}
-
-	if !updated {
-		return errors.Errorf("provider %s with subject %s not found in credentials", provider, subject)
-	}
-
-	creds.Config, err = json.Marshal(conf)
-	if err != nil {
-		return err
-	}
-
-	i.Credentials[s.ID()] = *creds
-
-	// Persist the updated credentials to the database
-	// This ensures the webhook can fetch fresh credentials when it queries the identity
-	if err := s.d.PrivilegedIdentityPool().UpdateIdentity(ctx, i); err != nil {
-		return errors.WithStack(err)
-	}
-
-	return nil
-}
-
 // updateTraitsFromClaims re-runs the Jsonnet mapper with fresh claims to update identity traits.
 // This is called during login to ensure traits stay in sync with the IdP.
 // Uses the same Jsonnet mapper execution as registration for consistency.
